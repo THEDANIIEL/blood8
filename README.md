@@ -20,7 +20,7 @@ A full CHIP-8 virtual machine — 4 KB RAM, 16 registers, a 16-level call stack,
 64×32 XOR-sprite display, delay/sound timers, and a 16-key keypad — implemented in
 [Blood](https://blood-lang.org), the new systems language from the team behind
 OpenCode. It compiles to a WebAssembly module smaller than most favicons, and the
-[`demo/`](demo/) folder wraps it in a single HTML page that boots the emulator,
+[`docs/`](docs/) folder wraps it in a single HTML page that boots the emulator,
 runs a built-in hand-assembled bouncing-ball ROM, and lets you drag in any
 `.ch8` ROM to play classic CHIP-8 games in your browser.
 
@@ -55,12 +55,12 @@ blood test
 ./build.sh
 
 # serve the demo and open it
-cd demo && python3 -m http.server 8000
+cd docs && python3 -m http.server 8000
 # → http://localhost:8000
 ```
 
 Drop any `.ch8` ROM onto the page to play it. The built-in demo ROM is a
-34-byte bouncing ball, hand-assembled in [`demo/index.html`](demo/index.html).
+34-byte bouncing ball, hand-assembled in [`docs/index.html`](docs/index.html).
 
 ## How it works
 
@@ -120,9 +120,9 @@ CHIP-8's 16-key hex keypad maps to a 4×4 block:
 main.blood          the entire emulator (~500 lines: opcodes, sprites, fonts, tests)
 package.blood       package manifest + FFI export symbols
 build.sh            build + size check
-demo/index.html     browser host: canvas, keyboard, drag-drop ROMs, sound
-demo/chip8.wasm     the compiled module (checked in, ready to serve)
-demo/smoke.mjs      end-to-end ABI + opcode smoke tests (node demo/smoke.mjs)
+docs/index.html     browser host: canvas, keyboard, drag-drop ROMs, sound
+docs/chip8.wasm     the compiled module (checked in, ready to serve)
+docs/smoke.mjs      end-to-end ABI + opcode smoke tests (node docs/smoke.mjs)
 docs/demo.gif       recorded from the real emulator
 ```
 
