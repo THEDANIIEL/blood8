@@ -3,7 +3,12 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>blood8 — CHIP-8 in Blood</title>
+<title>blood8 — a CHIP-8 emulator in 3 KB of WebAssembly</title>
+<meta name="description" content="A complete CHIP-8 emulator written in the Blood programming language, compiled to a ~3 KB gzipped WebAssembly module. Zero imports, zero unsafe, no GC.">
+<meta property="og:title" content="blood8 — CHIP-8 in 3 KB of WebAssembly">
+<meta property="og:description" content="A complete CHIP-8 emulator in Blood. ~3 KB gzipped WASM, zero imports, zero unsafe, no GC.">
+<meta property="og:image" content="https://thedaniiel.github.io/blood8/demo.gif">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230b0d10'/><text x='16' y='23' font-size='18' font-family='monospace' font-weight='bold' fill='%23e5484d' text-anchor='middle'>8</text></svg>">
 <style>
   :root {
     --bg: #0b0d10;
@@ -112,8 +117,14 @@
     text-align: center;
   }
   .keypad-help th { color: var(--text); background: var(--panel); font-weight: 600; }
+  .about { margin-top: 2rem; max-width: 560px; color: var(--dim); font-size: 0.72rem; line-height: 1.8; text-align: center; }
+  .about b { color: var(--text); }
+  .about a { color: var(--accent-2); text-decoration: none; }
+  .about a:hover { text-decoration: underline; }
+  #ops { color: var(--accent-2); }
   footer { margin-top: 2.5rem; color: var(--dim); font-size: 0.72rem; text-align: center; }
   footer a { color: var(--accent-2); text-decoration: none; }
+  footer a:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -140,7 +151,7 @@
     <input type="file" id="rom-file" accept=".ch8,.rom,.bin" hidden>
   </div>
   <div id="dropzone">drop a .ch8 ROM here — or click to browse</div>
-  <div id="status">ROM: <b>built-in demo (bouncing ball)</b> · 34 bytes</div>
+  <div id="status">ROM: <b>built-in demo (bouncing ball)</b> · 34 bytes · <span id="ops">0</span> opcodes</div>
 </div>
 
 <div class="keypad-help">
@@ -157,8 +168,15 @@
   </table>
 </div>
 
+<div class="about">
+  <b>blood8</b> is a complete CHIP-8 virtual machine — 35 opcodes, XOR sprite
+  drawing with collision, delay/sound timers, a 16-key keypad — in a single
+  <a href="https://github.com/THEDANIIEL/blood8/blob/main/main.blood">main.blood</a>.
+  The entire emulator gzips to ~3 KB: <b>smaller than the GIF on its README</b>.
+</div>
+
 <footer>
-  built with <a href="https://blood-lang.org">blood 0.0.26</a> ·
+  written in <a href="https://blood-lang.org">blood 0.0.26</a> ·
   <a href="https://github.com/THEDANIIEL/blood8">source on github</a> · MIT
 </footer>
 
@@ -182,8 +200,13 @@ const inst = new WebAssembly.Instance(mod, {});
 const e = inst.exports;
 e.__wasm_call_ctors();
 
-// badge: real gzipped size (approximation: wasm size / 2.6 measured offline)
-document.getElementById("wasm-size").textContent = "3.2 KB";
+// measure our own gzipped size (CompressionStream is in every modern browser)
+try {
+  const gz = new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"));
+  const gzSize = (await new Response(gz).arrayBuffer()).byteLength;
+  document.getElementById("wasm-size").textContent =
+    gzSize >= 1024 ? (gzSize / 1024).toFixed(1) + " KB" : gzSize + " B";
+} catch { document.getElementById("wasm-size").textContent = "3.2 KB"; }
 
 // ─── state ────────────────────────────────────────────────────────────────────
 const STATE_SIZE = e.emu_state_size();
@@ -192,10 +215,10 @@ const outPtr = e.blood_alloc(2048, 16) >>> 0;
 const display = new Uint8Array(e.memory.buffer, outPtr, 2048);
 
 let rom = DEMO_ROM;
-let romName = "built-in demo (bouncing ball)";
 let running = true;
 let speed = 10;
 let soundOn = true;
+let ops = 0;
 
 function reset() {
   e.emu_init(statePtr, STATE_SIZE);
@@ -204,6 +227,7 @@ function reset() {
     new Uint8Array(e.memory.buffer, romPtr, rom.length).set(rom);
     e.emu_load_rom(statePtr, STATE_SIZE, romPtr, rom.length);
   }
+  ops = 0;
 }
 
 // ─── audio: square-wave beep while sound timer > 0 ────────────────────────────
@@ -256,17 +280,20 @@ function render() {
   ctx.putImageData(img, 0, 0);
 }
 
-// ─── main loop ────────────────────────────────────────────────────────────────
+// ─── main loop: setInterval keeps the VM stepping even in background tabs ────
 function frame() {
   if (running) {
     e.emu_tick_timers(statePtr, STATE_SIZE);
     for (let i = 0; i < speed; i++) e.emu_step(statePtr, STATE_SIZE);
+    ops += speed;
+    const el = document.getElementById("ops");
+    if (el) el.textContent = ops.toLocaleString("en-US");
   }
   const t = e.emu_get_timers(statePtr, STATE_SIZE);
   beep(((t >> 8) & 0xFF) > 0);
   render();
-  requestAnimationFrame(frame);
 }
+setInterval(frame, 1000 / 60);
 
 // ─── controls ─────────────────────────────────────────────────────────────────
 const btnPlay = document.getElementById("btn-play");
@@ -296,8 +323,7 @@ function loadRomFile(file) {
   file.arrayBuffer().then(buf => {
     if (buf.byteLength > 0xE00) { alert("ROM too big (max 3584 bytes)"); return; }
     rom = new Uint8Array(buf);
-    romName = `${file.name} · ${rom.length} bytes`;
-    statusEl.innerHTML = `ROM: <b>${romName}</b>`;
+    statusEl.innerHTML = `ROM: <b>${file.name}</b> · ${rom.length} bytes · <span id="ops">0</span> opcodes`;
     reset();
     running = true;
     btnPlay.textContent = "⏸ pause";
@@ -316,7 +342,6 @@ dropzone.addEventListener("drop", e2 => {
 
 // ─── go ───────────────────────────────────────────────────────────────────────
 reset();
-frame();
 </script>
 </body>
 </html>
