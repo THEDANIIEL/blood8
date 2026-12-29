@@ -1,0 +1,4 @@
+.blood-cache/
+frames.bin
+*.wasm.tmp
+.DS_Store

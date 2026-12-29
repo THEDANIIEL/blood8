@@ -1,0 +1,4 @@
+Package {
+    name: "chip8",
+    ffi: Ffi { symbols: ["emu_state_size", "emu_init", "emu_load_rom", "emu_set_key", "emu_step", "emu_get_display", "emu_get_timers", "emu_tick_timers"] }
+}

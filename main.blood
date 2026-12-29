@@ -1,0 +1,574 @@
+namespace chip8
+
+// ═════════════════════════════════════════════════════════════════════════════
+// State buffer layout (byte offsets into the buffer JS allocates)
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn off_mem() -> u64 { 0x0000 }     // 4096 bytes RAM (fonts 0x000-0x04F, program 0x200+)
+fn off_v() -> u64 { 0x1000 }       // 16 V-registers
+fn off_i() -> u64 { 0x1010 }       // I register (u16 LE)
+fn off_pc() -> u64 { 0x1012 }      // program counter (u16 LE)
+fn off_sp() -> u64 { 0x1014 }      // stack pointer (u8)
+fn off_stack() -> u64 { 0x1015 }   // 16 × u16 stack (32 bytes)
+fn off_delay() -> u64 { 0x1035 }   // delay timer (u8)
+fn off_sound() -> u64 { 0x1036 }   // sound timer (u8)
+fn off_keys() -> u64 { 0x1037 }    // 16 key states (u8 each)
+fn off_draw() -> u64 { 0x1047 }    // draw flag (u8)
+fn off_display() -> u64 { 0x1048 } // 64×32 pixels = 2048 bytes
+fn off_prng() -> u64 { 0x1848 }    // xorshift64 state (u64 LE)
+fn off_state_size() -> u64 { 0x1850 } // 6224 bytes total
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Buffer helpers
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn r8(s: [u8], off: u64) -> u8 {
+    s[off]
+}
+
+fn w8(mut s: [u8], off: u64, val: u8) {
+    s[off] = val
+}
+
+fn r16(s: [u8], off: u64) -> u64 {
+    s[off].to_u64() | (s[off + 1].to_u64() << 8)
+}
+
+fn w16(mut s: [u8], off: u64, val: u64) {
+    s[off] = (val & 0xFF).to_u8()
+    s[off + 1] = ((val >> 8) & 0xFF).to_u8()
+}
+
+fn r64(s: [u8], off: u64) -> u64 {
+    s[off].to_u64()
+    | (s[off + 1].to_u64() << 8)
+    | (s[off + 2].to_u64() << 16)
+    | (s[off + 3].to_u64() << 24)
+    | (s[off + 4].to_u64() << 32)
+    | (s[off + 5].to_u64() << 40)
+    | (s[off + 6].to_u64() << 48)
+    | (s[off + 7].to_u64() << 56)
+}
+
+fn w64(mut s: [u8], off: u64, val: u64) {
+    s[off] = (val & 0xFF).to_u8()
+    s[off + 1] = ((val >> 8) & 0xFF).to_u8()
+    s[off + 2] = ((val >> 16) & 0xFF).to_u8()
+    s[off + 3] = ((val >> 24) & 0xFF).to_u8()
+    s[off + 4] = ((val >> 32) & 0xFF).to_u8()
+    s[off + 5] = ((val >> 40) & 0xFF).to_u8()
+    s[off + 6] = ((val >> 48) & 0xFF).to_u8()
+    s[off + 7] = ((val >> 56) & 0xFF).to_u8()
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Exports (called from JavaScript)
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Returns the required state-buffer size in bytes.
+@export("emu_state_size")
+pub fn state_size() -> u32 {
+    off_state_size().to_u32()
+}
+
+/// Clear state, load fontset, reset registers, PC = 0x200.
+@export("emu_init")
+pub fn init(mut state: [u8]) {
+    let len = off_state_size()
+    let i = 0u64
+    loop {
+        if i >= len { break }
+        state[i] = 0u8
+        i += 1
+    }
+
+    // Load CHIP-8 fontset into the first 80 bytes of RAM.
+    let fi = 0u64
+    loop {
+        if fi >= 80u64 { break }
+        state[off_mem() + fi] = font_byte(fi)
+        fi += 1
+    }
+
+    w16(mut state, off_pc(), 0x200)          // programs start at 0x200
+    w64(mut state, off_prng(), 0x123456789ABCDEF0) // PRNG seed
+}
+
+/// Copy a ROM into RAM starting at 0x200.
+@export("emu_load_rom")
+pub fn load_rom(mut state: [u8], rom: [u8]) {
+    let ri = 0u64
+    loop {
+        if ri >= rom.len() { break }
+        state[off_mem() + 0x200 + ri] = rom[ri]
+        ri += 1
+    }
+}
+
+/// Set or release a key (0x0-0xF).
+@export("emu_set_key")
+pub fn set_key(mut state: [u8], key: u8, pressed: u8) {
+    if key < 16u8 {
+        state[off_keys() + key.to_u64()] = if pressed == 0 { 0u8 } else { 1u8 }
+    }
+}
+
+/// Execute one opcode. Returns 1 if the display changed (needs redraw).
+@export("emu_step")
+pub fn step(mut state: [u8]) -> u8 {
+    let pc = r16(state, off_pc())
+    let hi = r8(state, off_mem() + pc).to_u64()
+    let lo = r8(state, off_mem() + pc + 1).to_u64()
+    let op = (hi << 8) | lo
+
+    let n1 = (op >> 12) & 0xF
+    let n2 = (op >> 8) & 0xF
+    let n3 = (op >> 4) & 0xF
+    let n4 = op & 0xF
+    let nnn = op & 0x0FFF
+    let kk = (op & 0x00FF).to_u8()
+
+    let x = n2.to_u8()
+    let y = n3.to_u8()
+    let n = n4.to_u8()
+
+    let draw = 0u8
+
+    match n1 {
+        0 => {
+            match nnn {
+                0x0E0 => {
+                    // CLS: clear display
+                    let d = 0u64
+                    loop {
+                        if d >= 2048u64 { break }
+                        state[off_display() + d] = 0u8
+                        d += 1
+                    }
+                    draw = 1
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                0x0EE => {
+                    // RET: return from subroutine
+                    let sp = r8(state, off_sp())
+                    w16(mut state, off_pc(), r16(state, off_stack() + (sp - 1u8).to_u64() * 2))
+                    w8(mut state, off_sp(), sp - 1u8)
+                }
+                _ => {
+                    // SYS: ignored
+                    w16(mut state, off_pc(), pc + 2)
+                }
+            }
+        }
+        1 => {
+            // JP addr: jump to nnn
+            w16(mut state, off_pc(), nnn)
+        }
+        2 => {
+            // CALL addr: call subroutine at nnn
+            let sp = r8(state, off_sp())
+            w16(mut state, off_stack() + sp.to_u64() * 2, pc + 2)
+            w8(mut state, off_sp(), sp + 1u8)
+            w16(mut state, off_pc(), nnn)
+        }
+        3 => {
+            // SE Vx, byte: skip if Vx == kk
+            let vx = r8(state, off_v() + x.to_u64())
+            if vx == kk {
+                w16(mut state, off_pc(), pc + 4)
+            } else {
+                w16(mut state, off_pc(), pc + 2)
+            }
+        }
+        4 => {
+            // SNE Vx, byte: skip if Vx != kk
+            let vx = r8(state, off_v() + x.to_u64())
+            if vx != kk {
+                w16(mut state, off_pc(), pc + 4)
+            } else {
+                w16(mut state, off_pc(), pc + 2)
+            }
+        }
+        5 => {
+            // SE Vx, Vy: skip if Vx == Vy
+            let vx = r8(state, off_v() + x.to_u64())
+            let vy = r8(state, off_v() + y.to_u64())
+            if vx == vy {
+                w16(mut state, off_pc(), pc + 4)
+            } else {
+                w16(mut state, off_pc(), pc + 2)
+            }
+        }
+        6 => {
+            // LD Vx, byte: Vx = kk
+            w8(mut state, off_v() + x.to_u64(), kk)
+            w16(mut state, off_pc(), pc + 2)
+        }
+        7 => {
+            // ADD Vx, byte: Vx += kk
+            let vx = r8(state, off_v() + x.to_u64())
+            w8(mut state, off_v() + x.to_u64(), vx.wrapping_add(kk))
+            w16(mut state, off_pc(), pc + 2)
+        }
+        8 => {
+            match n4 {
+                0 => { // LD Vx, Vy
+                    let vy = r8(state, off_v() + y.to_u64())
+                    w8(mut state, off_v() + x.to_u64(), vy)
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                1 => { // OR Vx, Vy
+                    let vx = r8(state, off_v() + x.to_u64())
+                    let vy = r8(state, off_v() + y.to_u64())
+                    w8(mut state, off_v() + x.to_u64(), vx | vy)
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                2 => { // AND Vx, Vy
+                    let vx = r8(state, off_v() + x.to_u64())
+                    let vy = r8(state, off_v() + y.to_u64())
+                    w8(mut state, off_v() + x.to_u64(), vx & vy)
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                3 => { // XOR Vx, Vy
+                    let vx = r8(state, off_v() + x.to_u64())
+                    let vy = r8(state, off_v() + y.to_u64())
+                    w8(mut state, off_v() + x.to_u64(), vx ^ vy)
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                4 => { // ADD Vx, Vy: VF = carry
+                    let vx = r8(state, off_v() + x.to_u64()).to_u64()
+                    let vy = r8(state, off_v() + y.to_u64()).to_u64()
+                    let sum = vx + vy
+                    w8(mut state, off_v() + x.to_u64(), (sum & 0xFF).to_u8())
+                    w8(mut state, off_v() + 15u64, if sum > 0xFF { 1u8 } else { 0u8 })
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                5 => { // SUB Vx, Vy: VF = not borrow
+                    let vx = r8(state, off_v() + x.to_u64())
+                    let vy = r8(state, off_v() + y.to_u64())
+                    w8(mut state, off_v() + x.to_u64(), vx.wrapping_sub(vy))
+                    w8(mut state, off_v() + 15u64, if vx > vy { 1u8 } else { 0u8 })
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                6 => { // SHR Vx: VF = LSB of Vx
+                    let vx = r8(state, off_v() + x.to_u64())
+                    w8(mut state, off_v() + x.to_u64(), vx >> 1)
+                    w8(mut state, off_v() + 15u64, vx & 1u8)
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                7 => { // SUBN Vx, Vy: Vx = Vy - Vx, VF = not borrow
+                    let vx = r8(state, off_v() + x.to_u64())
+                    let vy = r8(state, off_v() + y.to_u64())
+                    w8(mut state, off_v() + x.to_u64(), vy.wrapping_sub(vx))
+                    w8(mut state, off_v() + 15u64, if vy > vx { 1u8 } else { 0u8 })
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                _ => { // SHL Vx: VF = MSB of Vx
+                    let vx = r8(state, off_v() + x.to_u64())
+                    w8(mut state, off_v() + x.to_u64(), vx << 1)
+                    w8(mut state, off_v() + 15u64, if vx & 0x80 != 0 { 1u8 } else { 0u8 })
+                    w16(mut state, off_pc(), pc + 2)
+                }
+            }
+        }
+        9 => {
+            // SNE Vx, Vy: skip if Vx != Vy
+            let vx = r8(state, off_v() + x.to_u64())
+            let vy = r8(state, off_v() + y.to_u64())
+            if vx != vy {
+                w16(mut state, off_pc(), pc + 4)
+            } else {
+                w16(mut state, off_pc(), pc + 2)
+            }
+        }
+        0xA => {
+            // LD I, addr: I = nnn
+            w16(mut state, off_i(), nnn)
+            w16(mut state, off_pc(), pc + 2)
+        }
+        0xB => {
+            // JP V0, addr: PC = V0 + nnn
+            let v0 = r8(state, off_v()).to_u64()
+            w16(mut state, off_pc(), v0 + nnn)
+        }
+        0xC => {
+            // RND Vx, byte: Vx = random & kk
+            let r = prng_next(mut state)
+            w8(mut state, off_v() + x.to_u64(), r & kk)
+            w16(mut state, off_pc(), pc + 2)
+        }
+        0xD => {
+            // DRW Vx, Vy, n: draw sprite, VF = collision
+            draw = draw_sprite(mut state, x, y, n)
+            w16(mut state, off_pc(), pc + 2)
+        }
+        0xE => {
+            match kk {
+                0x9E => { // SKP Vx: skip if key Vx pressed
+                    let vx = r8(state, off_v() + x.to_u64())
+                    let pressed = r8(state, off_keys() + vx.to_u64())
+                    if pressed == 1u8 {
+                        w16(mut state, off_pc(), pc + 4)
+                    } else {
+                        w16(mut state, off_pc(), pc + 2)
+                    }
+                }
+                0xA1 => { // SKNP Vx: skip if key Vx not pressed
+                    let vx = r8(state, off_v() + x.to_u64())
+                    let pressed = r8(state, off_keys() + vx.to_u64())
+                    if pressed == 0u8 {
+                        w16(mut state, off_pc(), pc + 4)
+                    } else {
+                        w16(mut state, off_pc(), pc + 2)
+                    }
+                }
+                _ => { w16(mut state, off_pc(), pc + 2) }
+            }
+        }
+        0xF => {
+            match kk {
+                0x07 => { // LD Vx, DT: Vx = delay timer
+                    let dt = r8(state, off_delay())
+                    w8(mut state, off_v() + x.to_u64(), dt)
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                0x0A => { // LD Vx, K: wait for key, Vx = key
+                    let found = 0u8
+                    let key_val = 0u8
+                    let ki = 0u64
+                    loop {
+                        if ki >= 16u64 { break }
+                        if r8(state, off_keys() + ki) == 1u8 {
+                            found = 1u8
+                            key_val = ki.to_u8()
+                            break
+                        }
+                        ki += 1
+                    }
+                    if found == 1u8 {
+                        w8(mut state, off_v() + x.to_u64(), key_val)
+                        w16(mut state, off_pc(), pc + 2)
+                    }
+                    // else: don't advance PC, retry next step
+                }
+                0x15 => { // LD DT, Vx: delay timer = Vx
+                    let vx = r8(state, off_v() + x.to_u64())
+                    w8(mut state, off_delay(), vx)
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                0x18 => { // LD ST, Vx: sound timer = Vx
+                    let vx = r8(state, off_v() + x.to_u64())
+                    w8(mut state, off_sound(), vx)
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                0x1E => { // ADD I, Vx: I += Vx
+                    let i = r16(state, off_i())
+                    let vx = r8(state, off_v() + x.to_u64()).to_u64()
+                    w16(mut state, off_i(), i + vx)
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                0x29 => { // LD F, Vx: I = sprite address for Vx
+                    let vx = r8(state, off_v() + x.to_u64()).to_u64()
+                    w16(mut state, off_i(), vx * 5)
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                0x33 => { // LD B, Vx: BCD of Vx at I, I+1, I+2
+                    let vx = r8(state, off_v() + x.to_u64())
+                    let i = r16(state, off_i())
+                    state[off_mem() + i] = vx / 100u8
+                    state[off_mem() + i + 1] = (vx / 10u8) % 10u8
+                    state[off_mem() + i + 2] = vx % 10u8
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                0x55 => { // LD [I], V0..Vx to memory
+                    let i = r16(state, off_i())
+                    let k = 0u64
+                    loop {
+                        if k > x.to_u64() { break }
+                        state[off_mem() + i + k] = r8(state, off_v() + k)
+                        k += 1
+                    }
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                0x65 => { // LD V0..Vx, [I]: read memory into V0..Vx
+                    let i = r16(state, off_i())
+                    let k = 0u64
+                    loop {
+                        if k > x.to_u64() { break }
+                        w8(mut state, off_v() + k, state[off_mem() + i + k])
+                        k += 1
+                    }
+                    w16(mut state, off_pc(), pc + 2)
+                }
+                _ => { w16(mut state, off_pc(), pc + 2) }
+            }
+        }
+        _ => { w16(mut state, off_pc(), pc + 2) }
+    }
+
+    draw
+}
+
+/// Copy the 64×32 display buffer to `out` (2048 bytes).
+@export("emu_get_display")
+pub fn get_display(state: [u8], mut out: [u8]) {
+    let i = 0u64
+    loop {
+        if i >= 2048u64 { break }
+        out[i] = r8(state, off_display() + i)
+        i += 1
+    }
+}
+
+/// Decrement delay and sound timers (call once per frame at 60 Hz).
+@export("emu_tick_timers")
+pub fn tick_timers(mut state: [u8]) {
+    let dt = r8(state, off_delay())
+    if dt > 0u8 {
+        w8(mut state, off_delay(), dt - 1u8)
+    }
+    let st = r8(state, off_sound())
+    if st > 0u8 {
+        w8(mut state, off_sound(), st - 1u8)
+    }
+}
+
+/// Return delay and sound timers packed into a u32 (delay = low byte).
+@export("emu_get_timers")
+pub fn get_timers(state: [u8]) -> u32 {
+    let delay = r8(state, off_delay()).to_u64()
+    let sound = r8(state, off_sound()).to_u64()
+    (delay | (sound << 8)).to_u32()
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Internal: sprite drawing (0xDxyn)
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn draw_sprite(mut state: [u8], vx: u8, vy: u8, n: u8) -> u8 {
+    let x0 = r8(state, off_v() + vx.to_u64()) % 64u8
+    let y0 = r8(state, off_v() + vy.to_u64()) % 32u8
+    let i = r16(state, off_i())
+    let collision = 0u8
+
+    let row = 0u64
+    loop {
+        if row >= n.to_u64() { break }
+        let sprite_byte = r8(state, off_mem() + i + row)
+        let yy = (y0.to_u64() + row) % 32u64
+
+        let b = 7u64
+        loop {
+            let pixel = (sprite_byte.to_u64() >> b) & 1u64
+            let xx = (x0.to_u64() + (7u64 - b)) % 64u64
+            let idx = off_display() + yy * 64u64 + xx
+            let existing = r8(state, idx)
+            if pixel == 1u64 && existing == 1u8 {
+                collision = 1u8
+                state[idx] = 0u8
+            } else if pixel == 1u64 {
+                state[idx] = 1u8
+            }
+            if b == 0 { break }
+            b -= 1
+        }
+
+        row += 1
+    }
+
+    collision
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// PRNG: xorshift64
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn prng_next(mut state: [u8]) -> u8 {
+    let s = r64(state, off_prng())
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    w64(mut state, off_prng(), s)
+    (s & 0xFF).to_u8()
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Font data (CHIP-8 fontset, 16 chars × 5 bytes)
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn font_byte(i: u64) -> u8 {
+    match i {
+        0 => 0xF0, 1 => 0x90, 2 => 0x90, 3 => 0x90, 4 => 0xF0,   // 0
+        5 => 0x20, 6 => 0x60, 7 => 0x20, 8 => 0x20, 9 => 0x70,   // 1
+        10 => 0xF0, 11 => 0x10, 12 => 0xF0, 13 => 0x80, 14 => 0xF0, // 2
+        15 => 0xF0, 16 => 0x10, 17 => 0xF0, 18 => 0x10, 19 => 0xF0, // 3
+        20 => 0x90, 21 => 0x90, 22 => 0xF0, 23 => 0x10, 24 => 0x10, // 4
+        25 => 0xF0, 26 => 0x80, 27 => 0xF0, 28 => 0x10, 29 => 0xF0, // 5
+        30 => 0xF0, 31 => 0x80, 32 => 0xF0, 33 => 0x90, 34 => 0xF0, // 6
+        35 => 0xF0, 36 => 0x10, 37 => 0x20, 38 => 0x40, 39 => 0x40, // 7
+        40 => 0xF0, 41 => 0x90, 42 => 0xF0, 43 => 0x90, 44 => 0xF0, // 8
+        45 => 0xF0, 46 => 0x90, 47 => 0xF0, 48 => 0x10, 49 => 0xF0, // 9
+        50 => 0xF0, 51 => 0x90, 52 => 0xF0, 53 => 0x90, 54 => 0x90, // A
+        55 => 0xE0, 56 => 0x90, 57 => 0xE0, 58 => 0x90, 59 => 0xE0, // B
+        60 => 0xF0, 61 => 0x80, 62 => 0x80, 63 => 0x80, 64 => 0xF0, // C
+        65 => 0xE0, 66 => 0x90, 67 => 0x90, 68 => 0x90, 69 => 0xE0, // D
+        70 => 0xF0, 71 => 0x80, 72 => 0xF0, 73 => 0x90, 74 => 0xF0, // E
+        75 => 0xF0, 76 => 0x80, 77 => 0xF0, 78 => 0x10, 79 => 0xF0, // F
+        _ => 0x00
+    }
+}
+
+test "state_size returns 6224 bytes" {
+    assert state_size() == 6224u32
+}
+
+test "font_byte returns correct sprite data" {
+    assert font_byte(0) == 0xF0u8   // '0' row 0
+    assert font_byte(4) == 0xF0u8   // '0' row 4
+    assert font_byte(5) == 0x20u8   // '1' row 0
+    assert font_byte(75) == 0xF0u8  // 'F' row 0
+    assert font_byte(79) == 0xF0u8  // 'F' row 4
+}
+
+test "init sets PC to 0x200 and loads fonts" {
+    let size = state_size().to_u64()
+    let buf = Vec.filled<u8>(size, 0u8)
+    let mem = buf.items.slice_mut(0, size)
+    init(mut mem)
+    assert r16(mem, off_pc()) == 0x200u64
+    assert r8(mem, off_mem()) == 0xF0u8   // font '0' row 0
+    assert r8(mem, off_mem() + 4) == 0xF0u8 // font '0' row 4
+}
+
+test "LD Vx, byte and ADD Vx, Vy with carry" {
+    let size = state_size().to_u64()
+    let buf = Vec.filled<u8>(size, 0u8)
+    let mem = buf.items.slice_mut(0, size)
+    init(mut mem)
+    // ROM at 0x200: LD V0, 0x0A; LD V1, 0x05; ADD V0, V1
+    load_rom(mut mem, [0x60u8, 0x0Au8, 0x61u8, 0x05u8, 0x80u8, 0x14u8])
+
+    // Step 1: LD V0, 0x0A
+    assert step(mut mem) == 0u8
+    assert r8(mem, off_v() + 0) == 0x0Au8
+    assert r16(mem, off_pc()) == 0x202u64
+
+    // Step 2: LD V1, 0x05
+    assert step(mut mem) == 0u8
+    assert r8(mem, off_v() + 1) == 0x05u8
+    assert r16(mem, off_pc()) == 0x204u64
+
+    // Step 3: ADD V0, V1 → V0 = 0x0F, VF = 0 (no carry)
+    assert step(mut mem) == 0u8
+    assert r8(mem, off_v() + 0) == 0x0Fu8
+    assert r8(mem, off_v() + 15) == 0u8   // VF = no carry
+
+    // Now test carry: V0 = 0xFF, V1 = 0x01, ADD V0, V1 → V0 = 0x00, VF = 1
+    w8(mut mem, off_v() + 0, 0xFFu8)
+    w8(mut mem, off_v() + 1, 0x01u8)
+    load_rom(mut mem, [0x80u8, 0x14u8])  // ADD V0, V1
+    w16(mut mem, off_pc(), 0x200)        // reset PC to execute the new opcode
+    assert step(mut mem) == 0u8
+    assert r8(mem, off_v() + 0) == 0x00u8  // wrapped
+    assert r8(mem, off_v() + 15) == 1u8   // VF = carry
+}
